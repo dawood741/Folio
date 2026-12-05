@@ -37,6 +37,12 @@ The supplied Caddyfile proxies the public domain to the production app on the sa
 
 In the authoritative DNS zone for av-autotech.com, add an A record named folio with the hosting server's public IPv4 address. When deploying behind a router, forward TCP ports 80 and 443 to the host running Caddy. Once the DNS record and inbound routing work, run Caddy with the included Caddyfile to provision HTTPS. The Node.js and PostgreSQL listeners stay on the private side of the proxy.
 
+## Deploy to Netlify
+
+Connect the GitHub repository to your Netlify project. The build publishes the Vite frontend and exposes the Express API through the Netlify Function. Netlify Database applies the SQL migrations in netlify/database/migrations and supplies its connection to the function.
+
+On a fresh production database, run the seed command with its connection URL and the owner credentials supplied as environment variables. Use DEMO_MODE=false. The local development database keeps its existing migration history.
+
 ## Checks
 
 Run `npm run build` for type checking and a production frontend bundle. Run `npm test` with `TEST_DATABASE_URL` pointing to a separate migrated database whose name ends in `_test`. Tests write fictional transactions and should run against a database reserved for testing.

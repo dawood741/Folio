@@ -10,5 +10,5 @@
     "noEmit": true,
     "types": ["node", "vite/client"]
   },
-  "include": ["src", "server", "test", "vite.config.ts"]
+  "include": ["src", "server", "netlify/functions", "test", "vite.config.ts"]
 }

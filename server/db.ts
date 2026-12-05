@@ -1,6 +1,11 @@
 import pg, { type PoolClient } from 'pg';
 
-export const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+export let pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+
+export function connectHostedDatabase(connectionString: string) {
+  pool = new pg.Pool({ connectionString, max: 3 });
+  pool.on('error', error => console.error('PostgreSQL idle connection failed', error.name));
+}
 export type Database = Pick<PoolClient, 'query'>;
 
 export async function transaction<T>(work: (client: PoolClient) => Promise<T>, readOnly = false): Promise<T> {
