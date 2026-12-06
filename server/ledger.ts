@@ -44,35 +44,35 @@ function getKey(value: unknown): string | null {
   return key.toLowerCase();
 }
 
-async function checkRequest(db: PoolClient, key: string | null, body: string, actor: string) {
+async function checkRequest(db: PoolClient, companyId: number, key: string | null, body: string, actor: string) {
   if (!key) return null;
-  await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [key]);
-  const prior = (await db.query('SELECT id, request_body, actor FROM journal_entries WHERE request_key = $1', [key])).rows[0];
+  await db.query('SELECT pg_advisory_xact_lock(hashtextextended($1, $2))', [key, companyId]);
+  const prior = (await db.query('SELECT id, request_body, actor FROM journal_entries WHERE request_key = $1 AND company_id = $2', [key, companyId])).rows[0];
   if (!prior) return null;
   if (prior.request_body !== body || prior.actor !== actor) throw new LedgerError('This request key has already been used.', 409);
   return prior.id as number;
 }
 
-async function insertEntry(db: PoolClient, entry: {
+async function insertEntry(db: PoolClient, companyId: number, entry: {
   date: string; kind: Kind | 'reversal'; description: string; reference?: string; contact?: number | null;
   reversalOf?: number; actor: string; key: string | null; source: string; lines: Line[];
 }) {
   const entryId: number = (await db.query(
-    `INSERT INTO journal_entries (entry_date, kind, description, reference, contact_id, reversal_of, actor, request_key, request_body)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+    `INSERT INTO journal_entries (entry_date, kind, description, reference, contact_id, reversal_of, actor, request_key, request_body, company_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
     [entry.date, entry.kind, entry.description, entry.reference || null, entry.contact, entry.reversalOf,
-     entry.actor, entry.key, entry.key ? entry.source : null],
+     entry.actor, entry.key, entry.key ? entry.source : null, companyId],
   )).rows[0].id;
-  await db.query(`INSERT INTO journal_lines (entry_id, position, account_id, amount)
-    SELECT $1, ord, account, amount
+  await db.query(`INSERT INTO journal_lines (entry_id, position, account_id, amount, company_id)
+    SELECT $1, ord, account, amount, $4
     FROM unnest($2::integer[], $3::bigint[]) WITH ORDINALITY AS lines(account, amount, ord)`,
-    [entryId, entry.lines.map(line => line.account), entry.lines.map(line => line.amount.toString())]);
-  await db.query('INSERT INTO audit_events (event_type, entry_id, actor) VALUES ($1, $2, $3)',
-    [entry.reversalOf ? 'entry.reversed' : 'entry.posted', entryId, entry.actor]);
+    [entryId, entry.lines.map(line => line.account), entry.lines.map(line => line.amount.toString()), companyId]);
+  await db.query('INSERT INTO audit_events (event_type, entry_id, actor, company_id) VALUES ($1, $2, $3, $4)',
+    [entry.reversalOf ? 'entry.reversed' : 'entry.posted', entryId, entry.actor, companyId]);
   return entryId;
 }
 
-export async function postEntry(payload: Record<string, unknown>, actor: string, requestKey?: unknown) {
+export async function postEntry(companyId: number, payload: Record<string, unknown>, actor: string, requestKey?: unknown) {
   const key = getKey(requestKey);
   const kind = payload.kind as Kind;
   if (!kinds.includes(kind)) throw new LedgerError('Select a transaction type.');
@@ -83,9 +83,9 @@ export async function postEntry(payload: Record<string, unknown>, actor: string,
   const source = JSON.stringify(payload);
 
   return transaction(async db => {
-    const duplicate = await checkRequest(db, key, source, actor);
+    const duplicate = await checkRequest(db, companyId, key, source, actor);
     if (duplicate != null) return duplicate;
-    const accounts = (await db.query<Account>('SELECT id, role, category, liquid FROM accounts')).rows;
+    const accounts = (await db.query<Account>('SELECT id, role, category, liquid FROM accounts WHERE company_id = $1', [companyId])).rows;
     const role = (name: string) => accounts.find(account => account.role === name)!.id;
     const selected = (value: unknown, label: string, accepts: (account: Account) => boolean) => {
       const id = getId(value, label);
@@ -127,7 +127,7 @@ export async function postEntry(payload: Record<string, unknown>, actor: string,
         const document = (await db.query(
           `SELECT d.contact_id, d.total, j.kind, j.entry_date::text AS date, c.kind AS contact_kind
            FROM documents d JOIN journal_entries j ON j.id = d.entry_id JOIN contacts c ON c.id = d.contact_id
-           WHERE d.entry_id = $1 FOR UPDATE OF d, j`, [documentId])).rows[0];
+           WHERE d.entry_id = $1 AND d.company_id = $2 FOR UPDATE OF d, j`, [documentId, companyId])).rows[0];
         if (!document || document.contact_kind !== (kind === 'receipt' ? 'customer' : 'supplier')) {
           throw new LedgerError('Select an open invoice or bill.');
         }
@@ -168,31 +168,33 @@ export async function postEntry(payload: Record<string, unknown>, actor: string,
       }
     }
     if (contact && dueDate) {
-      const record = (await db.query('SELECT kind FROM contacts WHERE id = $1', [contact])).rows[0];
+      const record = (await db.query('SELECT kind FROM contacts WHERE id = $1 AND company_id = $2', [contact, companyId])).rows[0];
       const expected = credit === role('payable') ? 'supplier' : 'customer';
       if (record?.kind !== expected) throw new LedgerError('Select a valid ' + expected + '.');
     }
 
-    const id = await insertEntry(db, { date, kind, description, reference, contact, actor, key, source,
+    const id = await insertEntry(db, companyId, { date, kind, description, reference, contact, actor, key, source,
       lines: [{ account: debit, amount }, { account: credit, amount: -amount }] });
     if (dueDate && (openingDocument || kind === 'credit_sale' || kind === 'bill')) {
-      await db.query('INSERT INTO documents VALUES ($1, $2, $3, $4)', [id, contact, dueDate, amount.toString()]);
+      await db.query('INSERT INTO documents (entry_id, contact_id, due_date, total, company_id) VALUES ($1, $2, $3, $4, $5)',
+        [id, contact, dueDate, amount.toString(), companyId]);
     }
-    if (documentId) await db.query('INSERT INTO allocations VALUES ($1, $2, $3)', [id, documentId, amount.toString()]);
+    if (documentId) await db.query('INSERT INTO allocations (payment_id, document_id, amount, company_id) VALUES ($1, $2, $3, $4)',
+      [id, documentId, amount.toString(), companyId]);
     return id;
   });
 }
 
-export async function reverseEntry(entryId: number, payload: Record<string, unknown>, actor: string, requestKey?: unknown) {
+export async function reverseEntry(companyId: number, entryId: number, payload: Record<string, unknown>, actor: string, requestKey?: unknown) {
   const key = getKey(requestKey);
   const date = getDate(payload.date);
   const reason = getText(payload.reason, 'Reason', 160);
   const source = JSON.stringify({ entryId, date, reason });
   return transaction(async db => {
-    const duplicate = await checkRequest(db, key, source, actor);
+    const duplicate = await checkRequest(db, companyId, key, source, actor);
     if (duplicate != null) return duplicate;
     const original = (await db.query(`SELECT id, entry_date::text AS date, kind, contact_id,
-      reference FROM journal_entries WHERE id = $1 FOR UPDATE`, [entryId])).rows[0];
+      reference FROM journal_entries WHERE id = $1 AND company_id = $2 FOR UPDATE`, [entryId, companyId])).rows[0];
     if (!original) throw new LedgerError('Transaction not found.', 404);
     if (original.kind === 'reversal') throw new LedgerError('A reversal cannot be reversed.');
     if (date < original.date) throw new LedgerError('Reversal must be dated on or after the original transaction.');
@@ -209,7 +211,7 @@ export async function reverseEntry(entryId: number, payload: Record<string, unkn
     if (payments.active) throw new LedgerError('Reverse linked payments before reversing this invoice or bill.', 409);
     if (payments.last_reversal && date < payments.last_reversal) throw new LedgerError('Reversal date must be on or after all linked payment reversals.');
     const { rows } = await db.query('SELECT account_id AS account, -amount AS amount FROM journal_lines WHERE entry_id = $1 ORDER BY position', [entryId]);
-    return insertEntry(db, { date, kind: 'reversal', description: reason, reference: original.reference,
+    return insertEntry(db, companyId, { date, kind: 'reversal', description: reason, reference: original.reference,
       contact: original.contact_id, reversalOf: entryId, actor, key, source,
       lines: rows.map(line => ({ account: line.account, amount: BigInt(line.amount) })) });
   });

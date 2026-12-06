@@ -24,4 +24,7 @@ export type Workspace = {
   business: { name: string; currency: string }; today: string; from: string; asOf: string; accounts: Account[];
   contacts: Contact[]; documents: Document[]; entries: Entry[]; trend: { month: string; inflow: string; outflow: string }[];
 };
-export type User = { actor: string; isDemo: boolean };
+export type User = { actor: string; isDemo: boolean; isAdmin: boolean; mustChangePassword: boolean };
+export const companyCurrencies = ['PKR', 'USD', 'EUR', 'GBP', 'AED'] as const;
+export type AdminCompany = { id: number; name: string; currency: typeof companyCurrencies[number] };
+export type AdminUser = { id: string; email: string; companyId: number; active: boolean; isAdmin: boolean; mustChangePassword: boolean };

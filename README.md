@@ -1,6 +1,6 @@
 # Folio Business Ledger
 
-Folio is a single-business double-entry ledger built with React, TypeScript, Node.js, Express, and PostgreSQL. It includes a responsive dashboard, customer and supplier statements, cash transactions, invoice and bill balances, partial payments, reversals, financial reports, and CSV export.
+Folio is a double-entry ledger for multiple companies built with React, TypeScript, Node.js, Express, and PostgreSQL. Each company has its own accounts, contacts, transactions, and reports. The platform admin manages company workspaces and user access.
 
 ## Open the local demo
 
@@ -17,17 +17,20 @@ npm.cmd run dev
 
 If PostgreSQL is already running, run just `npm.cmd run dev`.
 
-## Set up a separate client workspace
+## Set up Folio and its first administrator
 
-Use a fresh PostgreSQL database owned by a dedicated application role. Copy `.env.example` to `.env` in that installation and set the database URL, business name, currency, owner email, and owner password. The initial setup supports PKR, USD, EUR, GBP, and AED. Keep `DEMO_MODE=false` for the client workspace.
+Copy `.env.example` to `.env` and set the database URL, business name, currency, owner email, and owner password. Keep `DEMO_MODE=false` for a production installation. For an existing installation, the companies migration assigns existing users and ledger records to the original business.
 
 ```text
 npm ci
 npm run db:migrate
 npm run db:seed
+npm run admin:grant -- owner@example.com
 npm run build
 npm start
 ```
+
+Sign in as the administrator and open **Admin**. Create a company, then add a user assigned to that company. Folio displays a temporary password once and requires the user to change it before opening their ledger. You can reset passwords and disable or re-enable company users from the same page.
 
 Behind an HTTPS reverse proxy, set `APP_ORIGIN` to the exact public HTTPS origin, set `SECURE_COOKIES=true`, and keep the app listener private to the proxy. Keep database credentials and owner passwords outside the repository. Run `db:seed` with the desired owner password if that password needs to be reset, then remove the plaintext password from the runtime environment. Existing sessions for that owner are invalidated on the reset.
 
@@ -41,7 +44,7 @@ In the authoritative DNS zone for av-autotech.com, add an A record named folio w
 
 Connect the GitHub repository to your Netlify project. The build publishes the Vite frontend and exposes the Express API through the Netlify Function. Netlify Database applies the SQL migrations in netlify/database/migrations and supplies its connection to the function.
 
-On a fresh production database, run the seed command with its connection URL and the owner credentials supplied as environment variables. Use DEMO_MODE=false. The local development database keeps its existing migration history.
+On a fresh production database, run the seed command with its connection URL and the owner credentials supplied as environment variables. Use `DEMO_MODE=false`. Run `admin:grant` with the production connection URL and the intended administrator's existing email. After the companies migration, use a deploy that supports company-scoped authentication.
 
 ## Checks
 
@@ -51,4 +54,4 @@ Use PostgreSQL's `pg_dump` for regular backups and `pg_restore` into a separate 
 
 ## First version
 
-A single currency and workspace are configured at initialization. Ledger postings are immediate and posted entries are corrected with linked reversals. Persistent drafts, staff roles, and bank reconciliation are future additions.
+Each company selects one currency during setup. Ledger postings are immediate and posted entries are corrected with linked reversals.

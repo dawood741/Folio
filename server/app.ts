@@ -2,10 +2,18 @@ import express, { type Request, type Response } from 'express';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { randomBytes } from 'node:crypto';
-import { comparePassword, hashPassword, hashToken, sessionCookie, sessionDuration } from './auth';
-import { LedgerError, pool } from './db';
+import { comparePassword, hashPassword, hashToken, newPassword, sessionCookie, sessionDuration } from './auth';
+import { LedgerError, pool, transaction, type Database } from './db';
 import { getDate, getId, getText, postEntry, reverseEntry } from './ledger';
 import { readWorkspace } from './read';
+import { admin } from './admin';
+import type { User } from '../shared/ledger';
+
+type SessionUser = User & { companyId: number; ownerId: string | null };
+
+function publicUser({ actor, isDemo, isAdmin, mustChangePassword }: User): User {
+  return { actor, isDemo, isAdmin, mustChangePassword };
+}
 
 export function createApp({ production, demo, secure, origins }: {
   production: boolean;
@@ -47,28 +55,39 @@ export function createApp({ production, demo, secure, origins }: {
     return req.body;
   }
 
-  async function startSession(res: Response, ownerId: string | null) {
+  async function createSession(db: Database, ownerId: string | null, demoCompanyId: number | null = null) {
     const token = randomBytes(32).toString('base64url');
-    await pool.query('INSERT INTO sessions VALUES ($1, $2, $3)', [hashToken(token), ownerId, new Date(Date.now() + sessionDuration)]);
+    await db.query('INSERT INTO folio_sessions (token_hash, owner_id, expires_at, demo_company_id) VALUES ($1, $2, $3, $4)',
+      [hashToken(token), ownerId, new Date(Date.now() + sessionDuration), demoCompanyId]);
+    return token;
+  }
+
+  function setSessionCookie(res: Response, token: string) {
     res.cookie(sessionCookie, token, { ...cookieOptions, maxAge: sessionDuration });
   }
 
-  async function identity(req: Request) {
+  async function identity(req: Request): Promise<SessionUser | null> {
     const token = req.cookies[sessionCookie];
     if (typeof token !== 'string') return null;
     const { rows: [session] } = await pool.query(
-      `SELECT s.owner_id, o.email FROM sessions s LEFT JOIN owners o ON o.id = s.owner_id
-       WHERE s.token_hash = $1 AND s.expires_at > now()`, [hashToken(token)]);
-    if (!session || (session.owner_id == null && !demo)) return null;
-    return { actor: session.email ?? 'Demo owner', isDemo: session.owner_id == null };
+      `SELECT s.owner_id, o.email, o.is_platform_admin, o.must_change_password, COALESCE(o.company_id, s.demo_company_id) AS company_id
+       FROM folio_sessions s LEFT JOIN folio_users o ON o.id = s.owner_id
+       WHERE s.token_hash = $1 AND s.expires_at > now()
+         AND (o.active OR ($2 AND s.owner_id IS NULL AND s.demo_company_id IS NOT NULL))`, [hashToken(token), demo]);
+    if (!session) return null;
+    return { actor: session.email ?? 'Demo owner', isDemo: session.owner_id == null, companyId: session.company_id,
+      ownerId: session.owner_id, isAdmin: session.is_platform_admin === true, mustChangePassword: session.must_change_password === true };
   }
 
   app.get('/api/health', async (_req, res) => {
-    await pool.query('SELECT 1 FROM business LIMIT 1');
+    await pool.query('SELECT 1 FROM companies LIMIT 1');
     res.json({ ok: true });
   });
 
-  app.get('/api/session', async (req, res) => res.json({ user: await identity(req), demo }));
+  app.get('/api/session', async (req, res) => {
+    const user = await identity(req);
+    res.json({ user: user ? publicUser(user) : null, demo });
+  });
   app.post('/api/login', async (req, res) => {
     const key = req.ip ?? 'local';
     const now = Date.now();
@@ -79,23 +98,30 @@ export function createApp({ production, demo, secure, origins }: {
     const input = payload(req);
     const email = getText(input.email, 'Email', 254).toLowerCase();
     const password = getText(input.password, 'Password', 256, false);
-    const { rows: [owner] } = await pool.query('SELECT id, password_hash FROM owners WHERE email = $1', [email]);
-    const valid = await comparePassword(typeof input.password === 'string' ? input.password : password, owner?.password_hash ?? await anonymousHash);
-    if (!owner || !valid) throw new LedgerError('Email or password is incorrect.', 401);
+    const { token, user } = await transaction(async db => {
+      const { rows: [owner] } = await db.query(
+        'SELECT id, password_hash, active, is_platform_admin, must_change_password FROM folio_users WHERE email = $1 FOR UPDATE', [email]);
+      const valid = await comparePassword(typeof input.password === 'string' ? input.password : password, owner?.password_hash ?? await anonymousHash);
+      if (!owner?.active || !valid) throw new LedgerError('Email or password is incorrect.', 401);
+      const token = await createSession(db, owner.id);
+      return { token, user: { actor: email, isDemo: false, isAdmin: owner.is_platform_admin, mustChangePassword: owner.must_change_password } };
+    });
     attempts.delete(key);
-    await startSession(res, owner.id);
-    res.json({ user: { actor: email, isDemo: false } });
+    setSessionCookie(res, token);
+    res.json({ user });
   });
 
   app.post('/api/demo', async (_req, res) => {
     if (!demo) throw new LedgerError('Demo access is unavailable.', 404);
-    await startSession(res, null);
-    res.json({ user: { actor: 'Demo owner', isDemo: true } });
+    const { rows: [company] } = await pool.query('SELECT id FROM companies WHERE is_demo');
+    if (!company) throw new LedgerError('Initialize the demo workspace before opening it.', 503);
+    setSessionCookie(res, await createSession(pool, null, company.id));
+    res.json({ user: { actor: 'Demo owner', isDemo: true, isAdmin: false, mustChangePassword: false } });
   });
 
   app.post('/api/logout', async (req, res) => {
     if (typeof req.cookies[sessionCookie] === 'string') {
-      await pool.query('DELETE FROM sessions WHERE token_hash = $1', [hashToken(req.cookies[sessionCookie])]);
+      await pool.query('DELETE FROM folio_sessions WHERE token_hash = $1', [hashToken(req.cookies[sessionCookie])]);
     }
     res.clearCookie(sessionCookie, cookieOptions).sendStatus(204);
   });
@@ -107,23 +133,51 @@ export function createApp({ production, demo, secure, origins }: {
     next();
   });
 
+  app.post('/api/password', async (req, res) => {
+    const user: SessionUser = res.locals.user;
+    if (!user.ownerId) throw new LedgerError('This account cannot change its password.', 403);
+    const input = payload(req);
+    getText(input.currentPassword, 'Current password', 256);
+    const currentPassword = input.currentPassword as string;
+    const password = newPassword(input.newPassword);
+    if (currentPassword === password) throw new LedgerError('Choose a different password.');
+    const token = await transaction(async db => {
+      const { rows: [owner] } = await db.query('SELECT password_hash FROM folio_users WHERE id = $1 AND active FOR UPDATE', [user.ownerId]);
+      if (!owner || !(await comparePassword(currentPassword, owner.password_hash))) {
+        throw new LedgerError('Current password is incorrect.', 403);
+      }
+      await db.query('UPDATE folio_users SET password_hash = $2, must_change_password = false WHERE id = $1',
+        [user.ownerId, await hashPassword(password)]);
+      await db.query('DELETE FROM folio_sessions WHERE owner_id = $1', [user.ownerId]);
+      return createSession(db, user.ownerId);
+    });
+    setSessionCookie(res, token);
+    res.json({ user: publicUser({ ...user, mustChangePassword: false }) });
+  });
+
+  app.use('/api', (_req, res, next) => {
+    if ((res.locals.user as SessionUser).mustChangePassword) throw new LedgerError('Set your new password to continue.', 403);
+    next();
+  });
+  app.use('/api/admin', admin);
+
   app.get('/api/workspace', async (req, res) => {
     const { asOf, from } = req.query;
     if (from != null && (asOf == null || getDate(from) > getDate(asOf))) throw new LedgerError('Report start must be on or before the end date.');
-    res.json(await readWorkspace(asOf, from));
+    res.json(await readWorkspace(res.locals.user.companyId, asOf, from));
   });
 
   app.post('/api/entries', async (req, res) => {
     const key = req.get('idempotency-key');
     if (!key) throw new LedgerError('Request key is required.');
-    const id = await postEntry(payload(req), res.locals.user.actor, key);
+    const id = await postEntry(res.locals.user.companyId, payload(req), res.locals.user.actor, key);
     res.status(201).json({ id });
   });
 
   app.post('/api/entries/:id/reverse', async (req, res) => {
     const key = req.get('idempotency-key');
     if (!key) throw new LedgerError('Request key is required.');
-    const id = await reverseEntry(getId(req.params.id), payload(req), res.locals.user.actor, key);
+    const id = await reverseEntry(res.locals.user.companyId, getId(req.params.id), payload(req), res.locals.user.actor, key);
     res.status(201).json({ id });
   });
 
@@ -133,8 +187,8 @@ export function createApp({ production, demo, secure, origins }: {
     const email = getText(input.email, 'Email', 254, false);
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new LedgerError('Enter a valid email address.');
     if (input.kind !== 'customer' && input.kind !== 'supplier') throw new LedgerError('Select customer or supplier.');
-    const { rows: [row] } = await pool.query('INSERT INTO contacts (name, kind, email) VALUES ($1, $2, $3) RETURNING id',
-      [name, input.kind, email || null]);
+    const { rows: [row] } = await pool.query('INSERT INTO contacts (name, kind, email, company_id) VALUES ($1, $2, $3, $4) RETURNING id',
+      [name, input.kind, email || null, res.locals.user.companyId]);
     res.status(201).json(row);
   });
 
@@ -147,8 +201,8 @@ export function createApp({ production, demo, secure, origins }: {
       throw new LedgerError('Select an account category.');
     }
     const liquid = input.liquid === true && input.category === 'asset';
-    const { rows: [row] } = await pool.query('INSERT INTO accounts (code, name, category, liquid) VALUES ($1, $2, $3, $4) RETURNING id',
-      [code, name, input.category, liquid]);
+    const { rows: [row] } = await pool.query('INSERT INTO accounts (code, name, category, liquid, company_id) VALUES ($1, $2, $3, $4, $5) RETURNING id',
+      [code, name, input.category, liquid, res.locals.user.companyId]);
     res.status(201).json(row);
   });
 

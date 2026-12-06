@@ -10,6 +10,7 @@
     "dev": "tsx --env-file-if-exists=.env server/index.ts",
     "db:migrate": "tsx --env-file-if-exists=.env server/migrate.ts",
     "db:seed": "tsx --env-file-if-exists=.env server/seed.ts",
+    "admin:grant": "tsx --env-file-if-exists=.env server/grant-admin.ts",
     "typecheck": "tsc --noEmit",
     "build": "npm run typecheck && vite build",
     "start": "tsx --env-file-if-exists=.env server/index.ts --production",

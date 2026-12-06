@@ -1,4 +1,4 @@
-import { comparePassword, hashPassword } from './auth';
+import { comparePassword, hashPassword, newPassword } from './auth';
 import { pool, transaction } from './db';
 import { postEntry } from './ledger';
 
@@ -10,20 +10,32 @@ const password = process.env.OWNER_PASSWORD;
 
 try {
   if (!process.env.DATABASE_URL) throw new Error('Set DATABASE_URL before seeding.');
-  if (email && (!password || password.length < 12)) throw new Error('Set an owner password of at least 12 characters.');
+  if (email) newPassword(password);
   if (!demo && !email) throw new Error('Set OWNER_EMAIL and OWNER_PASSWORD for your owner login.');
 
-  await transaction(async db => {
-    await db.query('INSERT INTO business (name, currency) VALUES ($1, $2) ON CONFLICT DO NOTHING', [name, currency]);
+  const companyId: number = await transaction(async db => {
+    const { rows: [company] } = demo
+      ? await db.query(`INSERT INTO companies (name, currency, is_demo) VALUES ($1, $2, true)
+          ON CONFLICT (is_demo) WHERE is_demo DO UPDATE SET name = companies.name
+          RETURNING id`, [name, currency])
+      : await db.query(`UPDATE companies SET name = $1, currency = $2
+          WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM business)
+          AND NOT EXISTS (SELECT 1 FROM folio_users WHERE company_id = 1)
+          AND NOT EXISTS (SELECT 1 FROM journal_entries WHERE company_id = 1) RETURNING id`, [name, currency]);
+    const companyId = company?.id ?? 1;
+    await db.query('SELECT initialize_company_accounts($1)', [companyId]);
     if (email && password) {
-      const previous = (await db.query('SELECT id, password_hash FROM owners WHERE email = $1 FOR UPDATE', [email])).rows[0];
+      const previous = (await db.query('SELECT id, password_hash, company_id FROM folio_users WHERE email = $1 FOR UPDATE', [email])).rows[0];
       if (!previous) {
-        await db.query('INSERT INTO owners (email, password_hash) VALUES ($1, $2)', [email, await hashPassword(password)]);
+        await db.query('INSERT INTO folio_users (email, password_hash, company_id) VALUES ($1, $2, 1)', [email, await hashPassword(password)]);
+      } else if (previous.company_id !== 1) {
+        throw new Error('The owner email already belongs to a different workspace.');
       } else if (!(await comparePassword(password, previous.password_hash))) {
-        await db.query('UPDATE owners SET password_hash = $1 WHERE id = $2', [await hashPassword(password), previous.id]);
-        await db.query('DELETE FROM sessions WHERE owner_id = $1', [previous.id]);
+        await db.query('UPDATE folio_users SET password_hash = $1, must_change_password = false WHERE id = $2', [await hashPassword(password), previous.id]);
+        await db.query('DELETE FROM folio_sessions WHERE owner_id = $1', [previous.id]);
       }
     }
+    return companyId;
   });
 
   if (demo) {
@@ -35,18 +47,18 @@ try {
       ['Studio Supply', 'supplier', 'accounts@studiosupply.example'],
       ['Paper Plane', 'supplier', 'billing@paperplane.example'],
     ]) {
-      ids[contact] = (await pool.query(`INSERT INTO contacts (name, kind, email) VALUES ($1, $2, $3)
-        ON CONFLICT (name, kind) DO UPDATE SET name = EXCLUDED.name RETURNING id`, [contact, kind, address])).rows[0].id;
+      ids[contact] = (await pool.query(`INSERT INTO contacts (name, kind, email, company_id) VALUES ($1, $2, $3, $4)
+        ON CONFLICT (company_id, name, kind) DO UPDATE SET name = EXCLUDED.name RETURNING id`, [contact, kind, address, companyId])).rows[0].id;
     }
-    const accountIds = Object.fromEntries((await pool.query('SELECT role, id FROM accounts WHERE role IS NOT NULL')).rows.map(row => [row.role, row.id]));
-    const today = new Date((await pool.query('SELECT created_at::date::text AS day FROM business')).rows[0].day + 'T12:00:00Z');
+    const accountIds = Object.fromEntries((await pool.query('SELECT role, id FROM accounts WHERE role IS NOT NULL AND company_id = $1', [companyId])).rows.map(row => [row.role, row.id]));
+    const today = new Date((await pool.query('SELECT created_at::date::text AS day FROM companies WHERE id = $1', [companyId])).rows[0].day + 'T12:00:00Z');
     function date(offset: number, day: number) {
       return new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + offset, day)).toISOString().slice(0, 10);
     }
     const recentDay = Math.min(today.getUTCDate(), 24);
     let fixture = 0;
     const post = (kind: string, description: string, amount: string, when: string, details = {}) =>
-      postEntry({ kind, description, amount, date: when, ...details }, 'Demo setup',
+      postEntry(companyId, { kind, description, amount, date: when, ...details }, 'Demo setup',
         '3bcc1037-5996-4064-96a6-' + String(++fixture).padStart(12, '0'));
     await post('opening', 'Opening bank balance', '125000', date(-5, 1), { accountId: accountIds.bank });
     const incomes = ['146000', '192500', '175000', '236000', '205000'];

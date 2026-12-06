@@ -228,6 +228,28 @@ select { appearance: none; padding-right: 29px !important; background-image: lin
 .demo-access { display: grid; gap: 5px; margin-top: 19px; border-top: 1px solid var(--border); padding-top: 15px; }
 .demo-access p { text-align: center; font-size: .79rem; }
 .login-panel .form-error { margin: 14px 0 0; }
+.password-form { display: grid; gap: 14px; padding: 20px 22px; }
+.password-form > p:not(.form-error) { color: var(--muted); font-size: .9rem; line-height: 1.5; }
+.password-form > .button { justify-self: start; }
+.password-sign-out { margin-top: 14px; width: 100%; }
+.admin-layout { display: grid; gap: 17px; }
+.admin-loading { display: flex; align-items: center; gap: 14px; padding: 22px; }
+.admin-companies { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 11px; padding: 0 21px 21px; }
+.admin-company { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 13px; text-align: left; border: 1px solid #e6ddf3; border-radius: 12px; background: #faf7ff; }
+.admin-company:hover, .admin-company[aria-pressed="true"] { border-color: #9e7aee; background: #f1e7ff; }
+.admin-company-icon { display: grid; place-items: center; width: 38px; height: 38px; flex: 0 0 38px; border-radius: 10px; color: #6736bf; background: #ece0ff; }
+.admin-company strong, .admin-user strong { display: block; overflow-wrap: anywhere; }
+.admin-company small, .admin-user small { display: block; font-size: .78rem; color: var(--muted); }
+.admin-filters { display: flex; flex-wrap: wrap; gap: 10px; padding: 0 21px 14px; }
+.admin-filters select { max-width: 100%; padding: 8px 11px; border: 1px solid #e6ddf3; border-radius: 9px; color: inherit; background: white; }
+.admin-user { display: flex; align-items: center; gap: 9px; }
+.admin-user-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.admin-users { min-width: 650px; }
+.admin-disabled { color: #655d72; background: #f0edf3; }
+.admin-pending { color: #854a13; background: #fff0d6; }
+.admin-active { color: #146447; background: #dbf8ee; }
+.admin-notice { margin: 0 21px 12px; font-size: .86rem; color: #146447; }
+.admin-notice.form-error { color: #a02746; }
 .loader-card { padding: 20px; display: grid; gap: 12px; justify-items: center; }
 @media (min-width: 1500px) { .stat { padding: 19px 21px; } .main-content { padding-inline: 40px; } }
 @media (max-width: 1150px) {
